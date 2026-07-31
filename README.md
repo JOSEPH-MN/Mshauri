@@ -20,7 +20,7 @@ Nairobi's SMEs generate a constant stream of unorganized, fast-moving business d
 
 Instead of behaving like a generic chatbot, Mshauri AI is built around four cooperating capabilities:
 
-1. **A reasoning layer** (Gemma 4 via Hugging Face, with a Groq fallback) that explains trends and answers questions in natural language — including English, Swahili, Sheng, or mixed-language input.
+1. **A reasoning layer** (Gemma 4 via Hugging Face, with an NVIDIA fallback) that explains trends and answers questions in natural language — including English, Swahili, Sheng, or mixed-language input.
 2. **A retrieval layer** (Chroma + sentence-transformer embeddings) that grounds every answer in the business's own uploaded documents.
 3. **An analytics layer** (pandas-driven financial summaries, alerts, and a lightweight forecast) that turns raw CSV/Excel records into a live dashboard.
 4. **An agentic dashboard layer** that greets the owner each session with a business health score, prioritized actions, and a running "agent activity" log — the entry point into the app's day-to-day use.
@@ -71,7 +71,7 @@ Upload a CSV or Excel file with recognizable revenue/expense columns (`revenue`,
 The Dashboard tab greets the owner by business name each session with a business health score, a risk signal, prioritized actions (derived from keyword analysis of the owner's own documents), a Daily Strategic Brief, an Opportunity Radar, and a transparent **Agent Activity Timeline** showing the steps the assistant just took.
 
 ### 🎙️ Voice Interaction
-Record a voice note directly in the browser (`audio_recorder_streamlit`) and Mshauri AI transcribes it automatically — via the **xAI Speech-to-Text API** (`grok-stt`) by default, or a **local `faster-whisper`** model for fully offline transcription — then feeds the transcript straight into the same chat workflow. Failures surface a specific, human-readable reason (missing key, bad key, network error) instead of a silent failure.
+Record a voice note directly in the browser (`audio_recorder_streamlit`) and Mshauri AI transcribes it automatically using a **local `faster-whisper`** backend for offline transcription, then feeds the transcript straight into the same chat workflow. Failures surface a specific, human-readable reason (missing key, bad key, network error) instead of a silent failure.
 
 ### 📰 Live Business News Radar
 Pulls real-time headlines from Reuters Business, BBC Business, and a Kenya-business Google News query, and generates a short note connecting the top headline to the owner's specific industry and location.
@@ -83,7 +83,7 @@ Chat history is preserved per tab and passed back into the RAG chain on every tu
 If no LLM credentials are configured, a request fails, or **Offline Mode** is toggled on, Mshauri AI never breaks or shows a blank error — it falls back to a local, rules-based advisor that still reasons over document keywords (supplier, inventory, expenses) to produce a useful recommendation.
 
 ### 🔐 Transparent Environment Diagnostics
-A sidebar panel checks — without making live network calls — whether Hugging Face, Groq, and voice-transcription credentials are actually present, so a demo or judge can immediately see what's configured.
+A sidebar panel checks — without making live network calls — whether Hugging Face, NVIDIA, and voice-transcription setup are actually present, so a demo or judge can immediately see what's configured.
 
 ---
 
@@ -97,7 +97,7 @@ A sidebar panel checks — without making live network calls — whether Hugging
 
 **AI & Reasoning**
 - **Gemma 4** (`google/gemma-4-31B-it`) via Hugging Face `HuggingFaceEndpoint` + `ChatHuggingFace` — primary reasoning engine
-- **Groq** (`openai/gpt-oss-20b` via `langchain-groq`) — automatic fallback LLM
+- **NVIDIA** (`google/gemma-4-31b-it`) — automatic fallback LLM
 - LangChain (`create_retrieval_chain`, `create_stuff_documents_chain`, `ChatPromptTemplate`, `MessagesPlaceholder`) for RAG orchestration
 - Local, rules-based fallback reasoning when no model is reachable
 
@@ -116,8 +116,7 @@ A sidebar panel checks — without making live network calls — whether Hugging
 - Streamlit-native `line_chart` / `bar_chart` for revenue, expense, and profit trends *(Matplotlib/Plotly are on the roadmap for richer, exportable visuals)*
 
 **Speech Processing**
-- xAI Speech-to-Text API (`grok-stt`) — default provider, called directly via `requests` against `https://api.x.ai/v1/stt`
-- `faster-whisper` — optional local/offline transcription provider
+- `faster-whisper` — local/offline transcription provider
 - `audio-recorder-streamlit` — in-browser voice capture, with graceful degradation if unavailable
 
 **News Intelligence**
@@ -137,7 +136,7 @@ Before running the project, make sure you have:
 - **Git**
 - **Conda** or a virtual environment tool (recommended)
 - A **Hugging Face Access Token** (for the Gemma 4 endpoint and, optionally, embeddings)
-- Optionally, a **Groq API key** (LLM fallback) and an **xAI API key** (voice transcription)
+- Optionally, a **NVIDIA API key** (LLM fallback)
 
 > Mshauri AI is designed to run usefully even if some of these are missing — see [Offline Mode](#-resilient-by-design-offline-mode) above.
 
@@ -173,14 +172,13 @@ HUGGINGFACEHUB_API_TOKEN=your_huggingface_token
 # HF_TOKEN also works as an alias
 
 # Fallback reasoning engine (optional)
-GROQ_API_KEY=your_groq_api_key
+NVIDIA_API_KEY=your_nvidia_api_key
 
 # Voice transcription (optional)
-XAI_API_KEY=your_xai_api_key
-STT_PROVIDER=xai        # or "local" to use faster-whisper instead
+STT_PROVIDER=local
 ```
 
-> 💡 The Hugging Face and Groq keys can also be entered live from the app's sidebar (**🔐 AI access**) for a quick demo — no `.env` edit required, though those values only persist for the current session.
+> 💡 The Hugging Face and NVIDIA keys can also be entered live from the app's sidebar (**🔐 AI access**) for a quick demo — no `.env` edit required, though those values only persist for the current session.
 
 Launch the application:
 ```bash
@@ -240,7 +238,7 @@ MshauriAI/
 ├── .env                    # Local secrets (not committed)
 ├── core/
 │   ├── __init__.py
-│   └── speech.py           # xAI / faster-whisper speech-to-text backend
+│   └── speech.py           # faster-whisper speech-to-text backend
 ├── audio_storage/          # Voice notes saved at runtime (auto-created)
 └── README.md
 ```

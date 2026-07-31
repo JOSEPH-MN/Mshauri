@@ -1,1 +1,1 @@
-"""Core modules for Mshauri AI."""
+"""Compatibility package for the project-level speech module."""

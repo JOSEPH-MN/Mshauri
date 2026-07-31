@@ -1,3 +1,5 @@
+import utils.transport
+import utils.session
 import inspect
 import os
 import tempfile
@@ -11,7 +13,7 @@ import requests
 
 import pandas as pd
 import streamlit as st
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from langchain.chains import create_retrieval_chain
 from langchain.chains.combine_documents import create_stuff_documents_chain
 from langchain_core.documents import Document
@@ -41,11 +43,6 @@ except Exception:  # pragma: no cover
     Chroma = None
 
 try:
-    from langchain_groq import ChatGroq
-except Exception:  # pragma: no cover
-    ChatGroq = None
-
-try:
     import docx  # type: ignore
 except Exception:  # pragma: no cover
     docx = None
@@ -63,6 +60,26 @@ load_dotenv()
 st.set_page_config(page_title="Mshauri AI", page_icon="🌍", layout="wide")
 
 
+def read_dotenv_setting(*keys: str) -> str:
+    base_dir = os.path.dirname(__file__)
+    candidate_paths = [
+        os.path.join(base_dir, ".env"),
+        os.path.join(base_dir, ".env.local"),
+    ]
+    for candidate_path in candidate_paths:
+        if not os.path.exists(candidate_path):
+            continue
+        values = dotenv_values(candidate_path)
+        for key in keys:
+            value = values.get(key)
+            if value is not None and str(value).strip():
+                value = str(value).strip()
+                if value.startswith("="):
+                    value = value[1:]
+                return value
+    return ""
+
+
 def init_session_state() -> None:
     defaults = {
         "chat_history": [],
@@ -76,7 +93,8 @@ def init_session_state() -> None:
             "employees": 1,
             "years_operating": 1,
         },
-        "huggingface_token": os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN") or "",
+        "huggingface_token": read_dotenv_setting("HUGGINGFACEHUB_API_TOKEN", "HF_TOKEN") or os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN") or "",
+        "nvidia_api_key": read_dotenv_setting("NVIDIA_API_KEY", "NVAPI_KEY") or os.getenv("NVIDIA_API_KEY") or os.getenv("NVAPI_KEY") or "",
         "offline_mode": False,
         "strategist_voice_text": "",
         "whatsapp_voice_text": "",
@@ -103,6 +121,77 @@ def reset_session_state() -> None:
 
 init_session_state()
 
+
+def apply_page_styling() -> None:
+    st.markdown(
+        """
+        <style>
+        .app-shell { padding-bottom: 2rem; }
+        .hero-card {
+            background: linear-gradient(135deg, #0f172a 0%, #155e75 100%);
+            border-radius: 20px;
+            padding: 1.3rem 1.4rem;
+            color: white;
+            margin-bottom: 1rem;
+            box-shadow: 0 10px 30px rgba(15, 23, 42, 0.15);
+        }
+        .hero-card h1 { margin-bottom: 0.2rem; }
+        .hero-card p { margin-bottom: 0.25rem; color: rgba(255,255,255,0.92); }
+        .status-card {
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            padding: 0.9rem 1rem;
+            margin-bottom: 0.75rem;
+        }
+        .status-card strong { display: block; margin-bottom: 0.2rem; }
+        .empty-state {
+            background: #f8fafc;
+            border: 1px dashed #cbd5e1;
+            border-radius: 14px;
+            padding: 1rem 1rem 1.1rem;
+            margin-bottom: 0.9rem;
+            color: #334155;
+        }
+        [data-testid="stSidebar"] { background-color: #f8fafc; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_status_summary() -> None:
+    profile_ready = bool(
+        st.session_state.business_profile.get("business_name")
+        or st.session_state.business_profile.get("industry")
+    )
+    docs_ready = bool(st.session_state.documents)
+    llm_ready = bool(resolve_hf_token() or os.getenv("NVIDIA_API_KEY") or os.getenv("NVAPI_KEY"))
+    offline = st.session_state.get("offline_mode", False)
+
+    status_items = [
+        ("Business context", "Ready" if profile_ready else "Needs setup"),
+        ("Documents", f"{len(st.session_state.documents)} indexed" if docs_ready else "No documents"),
+        ("AI access", "Configured" if llm_ready else "Needs key"),
+        ("Operating mode", "Offline" if offline else "Online"),
+    ]
+
+    cols = st.columns(4)
+    for col, (label, value) in zip(cols, status_items):
+        with col:
+            st.markdown(
+                f"<div class='status-card'><strong>{label}</strong>{value}</div>",
+                unsafe_allow_html=True,
+            )
+
+
+def render_empty_state(title: str, description: str, hint: str) -> None:
+    st.markdown(
+        f"<div class='empty-state'><strong>{title}</strong><br>{description}<br><em>{hint}</em></div>",
+        unsafe_allow_html=True,
+    )
+
+
 def resolve_hf_token() -> str:
     token = st.session_state.get("huggingface_token") or os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN") or ""
     if token:
@@ -128,37 +217,82 @@ def build_embeddings():
 
 
 def build_llm():
+    """Prefer Gemma via Hugging Face and fall back to NVIDIA when available."""
     token = resolve_hf_token()
     if ChatHuggingFace is not None and HuggingFaceEndpoint is not None and token:
         try:
-            # ChatHuggingFace wraps an underlying LLM object — it must be built
-            # first via HuggingFaceEndpoint (or HuggingFaceHub/HuggingFacePipeline/
-            # HuggingFaceTextGenInference), then passed in as `llm=`. Passing
-            # model_name/task/temperature straight to ChatHuggingFace() (as before)
-            # left its `llm` field unset, which is exactly the None it complained about.
             hf_llm = HuggingFaceEndpoint(
                 repo_id="google/gemma-4-31B-it",
                 task="text-generation",
                 huggingfacehub_api_token=token,
                 temperature=0.2,
                 max_new_tokens=512,
-                provider="auto",  # let Hugging Face route to an available inference provider
+                provider="auto",
             )
             return ChatHuggingFace(llm=hf_llm)
         except Exception as exc:  # pragma: no cover
             st.warning(f"Hugging Face chat model could not be initialized: {exc}")
 
-    # llama3-8b-8192 was decommissioned by Groq on 08/30/25 — using it will
-    # always 400. openai/gpt-oss-20b is Groq's current recommended lightweight
-    # model as of mid-2026; check https://console.groq.com/docs/deprecations
-    # periodically since Groq's lineup changes often.
-    if ChatGroq is not None and os.getenv("GROQ_API_KEY"):
-        try:
-            return ChatGroq(model_name="openai/gpt-oss-20b", temperature=0.2)
-        except Exception as exc:  # pragma: no cover
-            st.warning(f"Groq could not be initialized: {exc}")
+    if os.getenv("NVIDIA_API_KEY") or os.getenv("NVAPI_KEY"):
+        return "nvidia"
 
     return None
+
+
+def call_nvidia_gemma(user_query: str, profile: dict, documents: List[Document], chat_history=None) -> str:
+    api_key = (os.getenv("NVIDIA_API_KEY") or os.getenv("NVAPI_KEY") or "").strip()
+    if not api_key:
+        return ""
+
+    business_context = profile.get("business_name") or "your business"
+    context_text = "\n".join(doc.page_content for doc in documents[:5])
+    if len(context_text) > 1200:
+        context_text = context_text[:1200]
+
+    messages = [{"role": "system", "content": (
+        "You are Mshauri AI, an expert AI business strategist for African SMEs. "
+        "Use the user's business context and uploaded documents as the source of truth. "
+        "Answer in a practical, business-focused way in the user's preferred language."
+    )}]
+
+    if chat_history:
+        for entry in normalize_chat_history(chat_history):
+            if isinstance(entry, HumanMessage):
+                messages.append({"role": "user", "content": str(entry.content)})
+            elif isinstance(entry, AIMessage):
+                messages.append({"role": "assistant", "content": str(entry.content)})
+
+    messages.append({
+        "role": "user",
+        "content": (
+            f"Business context: {business_context}\n"
+            f"Uploaded document context: {context_text}\n\n"
+            f"Question: {user_query}"
+        ),
+    })
+
+    payload = {
+        "messages": messages,
+        "model": "google/gemma-4-31b-it",
+        "chat_template_kwargs": {"enable_thinking": True},
+        "max_tokens": 16384,
+        "stream": False,
+        "temperature": 1,
+        "top_p": 0.95,
+    }
+    response = requests.post(
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        },
+        json=payload,
+        timeout=60,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(f"NVIDIA API error {response.status_code}: {response.text[:300]}")
+    data = response.json()
+    return str(data["choices"][0]["message"]["content"]).strip()
 
 
 def check_environment() -> List[dict]:
@@ -166,9 +300,8 @@ def check_environment() -> List[dict]:
 
     This only checks that credentials are *present* and reasonably well-formed
     (no stray quotes/whitespace from a copy-paste) — it does not make a network
-    call to verify a key is valid, so it won't catch a wrong-but-present key
-    like the Groq 401 case. Use it as a first pass before digging into error
-    banners.
+    call to verify a key is valid. Use it as a first pass before digging into
+    error banners.
     """
     def clean(value: str) -> str:
         return (value or "").strip().strip("'\"")
@@ -179,9 +312,8 @@ def check_environment() -> List[dict]:
         or os.getenv("HF_TOKEN")
         or ""
     )
-    groq_key = clean(os.getenv("GROQ_API_KEY", ""))
-    xai_key = clean(os.getenv("XAI_API_KEY", ""))
-    stt_provider = clean(os.getenv("STT_PROVIDER", "xai")).lower() or "xai"
+    nvidia_key = clean(os.getenv("NVIDIA_API_KEY", "") or os.getenv("NVAPI_KEY", ""))
+    stt_provider = clean(os.getenv("STT_PROVIDER", "local")).lower() or "local"
 
     return [
         {
@@ -190,14 +322,14 @@ def check_environment() -> List[dict]:
             "detail": "Token found" if hf_token else "HUGGINGFACEHUB_API_TOKEN / HF_TOKEN not set",
         },
         {
-            "name": "Groq (AI Strategist fallback)",
-            "ok": bool(groq_key) and ChatGroq is not None,
-            "detail": "Key found" if groq_key else "GROQ_API_KEY not set",
+            "name": "NVIDIA (Gemma fallback)",
+            "ok": bool(nvidia_key),
+            "detail": "Key found" if nvidia_key else "NVIDIA_API_KEY / NVAPI_KEY not set",
         },
         {
             "name": f"Voice transcription ({stt_provider})",
-            "ok": stt_provider != "xai" or bool(xai_key),
-            "detail": "Key found" if (stt_provider != "xai" or xai_key) else "XAI_API_KEY not set (STT_PROVIDER=xai)",
+            "ok": stt_provider == "local" or bool(nvidia_key),
+            "detail": "Local transcription is available" if stt_provider == "local" else "NVIDIA key found for fallback",
         },
     ]
 
@@ -252,6 +384,44 @@ def build_vector_store(documents: List[Document], embeddings):
     except Exception as exc:  # pragma: no cover
         st.warning(f"Vector store creation failed: {exc}")
         return None
+
+
+def build_agent_workflow(profile: dict, documents: List[Document]) -> List[dict]:
+    steps = [
+        {
+            "title": "Capture business context",
+            "detail": "Business profile details are used to personalize recommendations.",
+            "done": bool(profile.get("business_name") or profile.get("industry") or profile.get("location")),
+        },
+        {
+            "title": "Index uploaded documents",
+            "detail": "Documents are parsed and stored so the assistant can ground responses in your records.",
+            "done": bool(documents),
+        },
+        {
+            "title": "Extract priorities",
+            "detail": "The app identifies likely growth, risk, and cash-flow areas from your records.",
+            "done": bool(documents),
+        },
+        {
+            "title": "Draft an action plan",
+            "detail": "The assistant turns findings into practical next steps for the business owner.",
+            "done": bool(documents),
+        },
+    ]
+    return steps
+
+
+def build_agent_prompt_suggestions(profile: dict, documents: List[Document]) -> List[str]:
+    prompts = [
+        "Summarize the most important issues in my business right now.",
+        "What should I focus on this week to improve cash flow?",
+    ]
+    if documents:
+        prompts.insert(0, "Based on my documents, what are the top three actions I should take?")
+    if profile.get("business_name"):
+        prompts.append(f"Give me a tailored plan for {profile.get('business_name')}.")
+    return prompts[:4]
 
 
 def build_local_snapshot(profile: dict, documents: List[Document]) -> dict:
@@ -570,6 +740,14 @@ def normalize_chat_history(chat_history) -> List[object]:
 
 
 def generate_answer(user_query: str, profile: dict, documents: List[Document], llm, vector_store, chat_history=None) -> str:
+    if llm == "nvidia":
+        try:
+            answer = call_nvidia_gemma(user_query, profile, documents, chat_history=chat_history)
+            if answer:
+                return answer
+        except Exception as exc:  # pragma: no cover
+            st.warning(f"NVIDIA Gemma request failed, using local fallback: {exc}")
+
     if llm is not None and vector_store is not None and not st.session_state.get("offline_mode", False):
         try:
             retriever = vector_store.as_retriever(search_kwargs={"k": 4})
@@ -711,8 +889,19 @@ def process_voice_note(audio_bytes: bytes, mode: str) -> None:
             os.remove(temp_path)
 
 
-st.title("🌍 Mshauri AI")
-st.caption("Your AI operating system for African SMEs — dashboard first, consultant second, WhatsApp-style when it matters.")
+apply_page_styling()
+
+st.markdown(
+    """
+    <div class='hero-card'>
+        <h1>🌍 Mshauri AI</h1>
+        <p>Your AI operating system for African SMEs — dashboard first, consultant second, WhatsApp-style when it matters.</p>
+        <p>Use your business context, uploaded records, and local guidance to get practical next steps without the clutter of a demo dashboard.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+render_status_summary()
 
 with st.sidebar:
     st.header("🧠 Business profile")
@@ -735,12 +924,21 @@ with st.sidebar:
     st.divider()
     st.header("🔐 AI access")
     st.toggle("Offline mode", key="offline_mode", help="Use local analysis and cached insights when no model or internet is available.")
-    huggingface_token = st.text_input("Hugging Face token", value=st.session_state.get("huggingface_token", ""), type="password")
-    groq_key = st.text_input("Groq API key", value=os.getenv("GROQ_API_KEY", ""), type="password")
+    hf_initial_value = st.session_state.get("huggingface_token") or read_dotenv_setting("HUGGINGFACEHUB_API_TOKEN", "HF_TOKEN") or ""
+    nvidia_initial_value = st.session_state.get("nvidia_api_key") or read_dotenv_setting("NVIDIA_API_KEY", "NVAPI_KEY") or ""
+    st.session_state.setdefault("huggingface_token_input", hf_initial_value)
+    st.session_state.setdefault("nvidia_api_key_input", nvidia_initial_value)
+    huggingface_token = st.text_input("Hugging Face token", key="huggingface_token_input", type="password")
+    nvidia_key = st.text_input("NVIDIA API key", key="nvidia_api_key_input", type="password")
     if st.button("Save settings"):
         st.session_state.huggingface_token = huggingface_token
-        if groq_key:
-            os.environ["GROQ_API_KEY"] = groq_key
+        st.session_state.nvidia_api_key = nvidia_key
+        if nvidia_key:
+            os.environ["NVIDIA_API_KEY"] = nvidia_key
+            os.environ.pop("NVAPI_KEY", None)
+        else:
+            os.environ.pop("NVIDIA_API_KEY", None)
+            os.environ.pop("NVAPI_KEY", None)
         resolve_hf_token()
         st.success("Settings saved for this session.")
 
@@ -807,18 +1005,34 @@ with tabs[0]:
         st.write("• Use your uploaded documents to identify where profitability is slipping.")
 
     st.divider()
-    st.subheader("Agent Activity Timeline")
-    for item in [
-        "Analyzed your business profile",
-        "Reviewing uploaded documents",
-        "Prepared daily recommendations",
-        "Flagged likely growth or risk areas",
-    ]:
-        st.write(f"✓ {item}")
+    st.subheader("Agent workflow")
+    workflow_steps = build_agent_workflow(st.session_state.business_profile, st.session_state.documents)
+    for step in workflow_steps:
+        status = "✅" if step["done"] else "⏳"
+        st.write(f"{status} **{step['title']}** — {step['detail']}")
+
+    st.divider()
+    st.subheader("Recommended next actions")
+    action_items = []
+    if st.session_state.documents:
+        action_items.append("Review the strongest revenue or cost signals from your uploaded records.")
+        action_items.append("Use the AI strategist for a targeted decision or next-step recommendation.")
+    else:
+        action_items.append("Upload a few documents so the assistant can ground its guidance in your data.")
+    action_items.append("Use the quick prompts below to turn the assistant into an action planner.")
+    for item in action_items:
+        st.info(item)
 
 with tabs[1]:
     st.subheader("💬 AI Strategist")
     st.write("Speak naturally, in English, Swahili, or Sheng, and Mshauri will reason over your documents and business context.")
+
+    if not st.session_state.chat_history:
+        render_empty_state(
+            "Start the conversation",
+            "Ask about cash flow, suppliers, inventory, or growth priorities and Mshauri will respond with grounded guidance.",
+            "Try: 'Why are my profits falling?' or 'What should I focus on this week?'",
+        )
 
     st.caption("🎙️ Hold the microphone button to record a WhatsApp-style voice note. The transcript is inserted into the same chat workflow.")
     status_key = "voice_status_strategist"
@@ -841,6 +1055,15 @@ with tabs[1]:
     if st.session_state.get(preview_key):
         st.text_area("Transcript preview", st.session_state[preview_key], key="strategist_preview", disabled=True)
 
+    prompt_suggestions = build_agent_prompt_suggestions(st.session_state.business_profile, st.session_state.documents)
+    st.caption("Suggested prompts")
+    prompt_cols = st.columns(min(3, len(prompt_suggestions)))
+    for col, prompt in zip(prompt_cols, prompt_suggestions):
+        if col.button(prompt, key=f"prompt_{prompt[:10]}"):
+            st.session_state["strategist_voice_text"] = prompt
+            st.session_state["strategist_text"] = prompt
+            st.rerun()
+
     strategist_input = st.text_input("Ask your strategist", value=st.session_state.get("strategist_voice_text", ""), key="strategist_text")
     if st.button("Send to strategist") and strategist_input.strip():
         submit_message(strategist_input, "strategist")
@@ -856,6 +1079,13 @@ with tabs[1]:
 with tabs[2]:
     st.subheader("📱 WhatsApp Assistant")
     st.write("This mode is designed for quick, familiar business conversations that feel like chatting with a trusted advisor.")
+
+    if not st.session_state.whatsapp_history:
+        render_empty_state(
+            "Keep it conversational",
+            "Use this space for quick, high-signal questions that feel natural and immediate.",
+            "Try: 'How do I fix cash flow?' or 'Summarize the latest business risk.'",
+        )
 
     st.caption("🎙️ Record a quick voice note and it will be transcribed into the chat automatically.")
     status_key = "voice_status_whatsapp"
@@ -892,6 +1122,12 @@ with tabs[2]:
 with tabs[3]:
     st.subheader("📁 Document intelligence")
     financial_summary = st.session_state.get("financial_summary")
+    if not st.session_state.documents:
+        render_empty_state(
+            "Upload your business records",
+            "Add PDFs, CSVs, Excel files, or Word documents to unlock grounded analysis and a finance dashboard.",
+            "A few clean records are enough to start getting useful insights.",
+        )
     if st.session_state.documents:
         if financial_summary is None:
             financial_summary = build_financial_summary([type("DocWrapper", (), {"name": doc.metadata.get("source", ""), "getvalue": lambda self: doc.page_content.encode("utf-8")})() for doc in st.session_state.documents])
@@ -949,6 +1185,12 @@ with tabs[3]:
 with tabs[4]:
     st.subheader("📰 Business News")
     headlines = st.session_state.get("news_headlines") or fetch_business_headlines()
+    if not headlines:
+        render_empty_state(
+            "Live updates are loading",
+            "Business headlines will appear here once the feed is available.",
+            "You can still use the app while the news feed refreshes.",
+        )
     st.info(build_news_note(st.session_state.business_profile, st.session_state.documents, headlines))
     st.caption("Live briefings are fetched from public RSS feeds such as Reuters, BBC Business, and Google News.")
     for headline in headlines:
